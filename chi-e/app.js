@@ -5,13 +5,36 @@ const cats={storia:'Personaggi storici',scienza:'Scienziati',arte:'Pittori e art
 const eras={antica:'Fino al 1400',moderna:'1400–1850',contemporanea:'Dal 1850 a oggi'};
 let players=[1,1,3,4].map((level,i)=>({name:'Giocatore '+(i+1),level,score:0}));
 let people=[],seen=new Set(),blocked=new Set(),turn=0,round=0,phase='boot',question=null,py=null;
-let dynamicTried=new Map();
+let dynamicTried=new Map(), cohorts=[], optionHistory=[];
 const spin=$('spin'), feedback=$('feedback'), frame=$('frame'), canvas=$('canvas'), answers=$('answers');
 const shuffle=a=>{a=[...a];for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
+const nameKey=name=>name.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+function parseCohorts(text){
+ return text.trim().split(/\r?\n/).flatMap(row=>{
+  const [category,era,gender,year,cohort,names]=row.split('|');
+  return names.split(';').map(name=>({name:name.trim(),category,era,gender,year:Number(year),cohort}));
+ });
+}
+function compatible(c,p){return c.gender===p.gender&&c.category===p.category&&c.era===p.era}
+function selectOptions(p){
+ const c=p.correct, counts=new Map(), recent=new Map(), pool=new Map();
+ if(!['M','F'].includes(c.gender))throw Error('Metadati insufficienti');
+ const levels=new Map(p.people.map(x=>[nameKey(x.name),x.level]));
+ [...(p.history||[])].reverse().forEach((names,age)=>names.forEach(name=>{
+  const k=nameKey(name);counts.set(k,(counts.get(k)||0)+1);recent.set(k,(recent.get(k)||0)+Math.max(0,18-3*age));
+ }));
+ for(const x of [...p.cohorts,...p.people]){const k=nameKey(x.name);if(k!==nameKey(c.name)&&compatible(c,x)&&!pool.has(k))pool.set(k,x)}
+ const close=[...pool.values()].filter(x=>x.cohort===c.cohort);
+ const eligible=close.length>=6?close:[...pool.values()];
+ if(eligible.length<3)throw Error('Alternative compatibili insufficienti');
+ const score=x=>{const k=nameKey(x.name);return (x.cohort===c.cohort?0:16)+Math.min(Math.abs(x.year-c.year)/22,30)+Math.min((counts.get(k)||0)*4,32)+(recent.get(k)||0)+2*Math.abs((levels.get(k)??(c.level<=2?2:3))-c.level)+Math.random()*6};
+ const names=eligible.map(x=>[score(x),x.name]).sort((a,b)=>a[0]-b[0]).slice(0,3).map(x=>x[1]);
+ return shuffle([c.name,...names]);
+}
 function fallback(action,p){
  if(action==='parse')return p.text.trim().split('\n').flatMap(row=>{const [category,era,...groups]=row.split('|');return groups.flatMap((g,i)=>g.split(';').map(name=>({name:name.trim(),title:name.trim(),category,era,level:i+1})).filter(x=>x.name))});
  if(action==='candidates')return shuffle(p.people.filter(x=>!p.seen.includes(x.name)&&!p.blocked.includes(x.name)&&(p.category==='all'||x.category===p.category)&&(p.era==='all'||x.era===p.era)&&x.level===p.level));
- if(action==='options'){const c=p.correct;let pool=shuffle(p.people.filter(x=>x.name!==c.name&&x.category===c.category&&x.era===c.era)).sort((a,b)=>Math.abs(a.level-c.level)-Math.abs(b.level-c.level));let names=[...new Set(pool.map(x=>x.name))];if(names.length<3)throw Error('Alternative insufficienti');return shuffle([c.name,...names.slice(0,3)])}
+ if(action==='options')return selectOptions(p);
 }
 function engine(action,p){
  if(py){try{py.globals.set('action_arg',action);py.globals.set('payload_arg',JSON.stringify(p));return JSON.parse(py.runPython('dispatch(action_arg, payload_arg)'))}catch(e){console.warn('Motore Python, fallback',e)}}
@@ -42,16 +65,28 @@ async function fresh(category,era,level){
  const [min,max]=bands[level], roles=occupations[category].map(q=>'wd:'+q).join(' ');
  // Birth year is a proxy for period for the live discovery pool; curated figures use their career/impact.
  const time=era==='antica'?'?year < 1380':era==='moderna'?'?year >= 1380 && ?year < 1820':'?year >= 1820';
- const query=`SELECT DISTINCT ?person ?personLabel ?article ?links WHERE {
+ const query=`SELECT DISTINCT ?person ?personLabel ?article ?links ?gender ?year WHERE {
  VALUES ?occupation { ${roles} }
- ?person wdt:P31 wd:Q5; wdt:P106 ?occupation; wdt:P569 ?birth; wdt:P18 ?portrait; wikibase:sitelinks ?links .
+ VALUES ?gender { wd:Q6581097 wd:Q6581072 }
+ ?person wdt:P31 wd:Q5; wdt:P106 ?occupation; wdt:P569 ?birth; wdt:P21 ?gender; wdt:P18 ?portrait; wikibase:sitelinks ?links .
  BIND(YEAR(?birth) AS ?year) FILTER(${time}) FILTER(?links >= ${min} && ?links < ${max})
  ?article schema:about ?person; schema:isPartOf <https://it.wikipedia.org/> .
  SERVICE wikibase:label { bd:serviceParam wikibase:language "it,en". }
  } LIMIT 45 OFFSET ${(count%8)*45}`;
  try{
   const d=await json('https://query.wikidata.org/sparql?'+new URLSearchParams({query,format:'json'}),6500);
-  const incoming=shuffle(d.results.bindings).map(x=>{const title=decodeURIComponent(x.article.value.split('/wiki/')[1]).replaceAll('_',' ');return {name:x.personLabel.value,title,category,era,level,lang:'it',discovered:true}}).filter(x=>x.name&&!/^Q\d+$/.test(x.name)&&!people.some(p=>p.name===x.name||p.title===x.title));
+  const known=new Set(people.map(p=>nameKey(p.name)));
+  const incoming=shuffle(d.results.bindings).flatMap(x=>{
+   const title=decodeURIComponent(x.article.value.split('/wiki/')[1]).replaceAll('_',' ');
+   const name=x.personLabel.value, gender=x.gender.value.endsWith('/Q6581097')?'M':'F', year=Number(x.year.value);
+   const person={name,title,category,era,level,gender,year,lang:'it',discovered:true};
+   if(!name||/^Q\d+$/.test(name)||known.has(nameKey(name))||people.some(p=>p.title===title)||!Number.isFinite(year))return [];
+   const matched=cohorts.filter(p=>compatible(person,p)&&nameKey(p.name)!==nameKey(name));
+   if(matched.length<3)return [];
+   const exact=cohorts.find(p=>compatible(person,p)&&(nameKey(p.name)===nameKey(title)||nameKey(p.name)===nameKey(name)));
+   const nearest=exact||[...matched].sort((a,b)=>Math.abs(a.year-year)-Math.abs(b.year-year))[0];
+   person.cohort=nearest.cohort;known.add(nameKey(name));return [person];
+  });
   people.push(...incoming);return incoming;
  }catch(e){console.debug('Wikidata ricerca non disponibile',e);return []}
 }
@@ -102,8 +137,8 @@ async function spinRound(){
  else if(!found){setFeedback('Non riesco a caricare un ritratto in questo momento. Controlla la connessione e riprova, oppure cambia i filtri.');}
  frame.classList.remove('spinning');
  if(!found){blank('Nessun ritratto trovato');spin.textContent='Riprova';setPhase('ready');blocked.clear();return}
- const opts=engine('options',{people,correct:found});
- seen.add(found.name);
+ const opts=engine('options',{people,correct:found,cohorts,history:optionHistory});
+ seen.add(found.name);optionHistory.push(opts);
  question={person:found,player:p,playerName:nameOf(p,turn),options:opts};
  const img=document.createElement('img');img.src=found.image;img.alt='Ritratto misterioso da identificare';img.referrerPolicy='no-referrer';canvas.replaceChildren(img);frame.classList.add('reveal');$('categoryLabel').textContent=cats[found.category]+' • '+eras[found.era];
  answers.classList.remove('hidden');opts.forEach((opt,i)=>{let b=document.createElement('button');b.className='answer';let letter=document.createElement('span');letter.textContent='ABCD'[i];b.append(letter,document.createTextNode(opt));b.onclick=()=>answer(opt);answers.append(b)});
@@ -122,12 +157,12 @@ function answer(choice){
 }
 spin.onclick=()=>spinRound().catch(e=>{console.error(e);frame.classList.remove('spinning');blank('Riproviamo?');setFeedback('Si è verificato un errore. Riprova.');spin.textContent='Riprova';setPhase('ready')});
 $('add').onclick=()=>{if(players.length<4){players.push({name:'Giocatore '+(players.length+1),level:2,score:0});renderPlayers()}};
-$('reset').onclick=()=>{if(round>0&&!confirm('Azzerare punteggi e ritratti già visti?'))return;players.forEach(p=>p.score=0);turn=round=0;seen.clear();blocked.clear();question=null;answers.classList.add('hidden');answers.replaceChildren();frame.classList.remove('reveal');blank('Chi si nasconde nel quadro?');$('categoryLabel').textContent='';setFeedback('Premi il pulsante per pescare un ritratto.');spin.textContent='Gira il quadro';setPhase('ready')};
+$('reset').onclick=()=>{if(round>0&&!confirm('Azzerare punteggi e ritratti già visti?'))return;players.forEach(p=>p.score=0);turn=round=0;seen.clear();blocked.clear();optionHistory=[];question=null;answers.classList.add('hidden');answers.replaceChildren();frame.classList.remove('reveal');blank('Chi si nasconde nel quadro?');$('categoryLabel').textContent='';setFeedback('Premi il pulsante per pescare un ritratto.');spin.textContent='Gira il quadro';setPhase('ready')};
 $('settingsToggle').onclick=()=>$('settings').classList.toggle('hidden');
 async function init(){
- try{const resp=await fetch('catalog.txt');if(!resp.ok)throw Error('Catalogo');const text=await resp.text();people=engine('parse',{text});try{const cache=await fetch('portraits.json');if(cache.ok){const data=await cache.json();people=people.map(p=>({...p,...(data[p.title]||{})}))}}catch(e){console.debug('Cache non disponibile',e)}setPhase('ready');$('engineStatus').textContent=people.length+' voci selezionate · caricamento Python';
+ try{const resp=await fetch('catalog.txt');if(!resp.ok)throw Error('Catalogo');const text=await resp.text();people=engine('parse',{text});const meta=await fetch('cohorts.txt?v=2');if(!meta.ok)throw Error('Alternative');cohorts=parseCohorts(await meta.text());const index=new Map(cohorts.map(p=>[[p.category,p.era,p.name].join('|'),p]));people=people.map(p=>{const m=index.get([p.category,p.era,p.name].join('|'));if(!m)throw Error('Metadati mancanti: '+p.name);return {...m,...p}});try{const cache=await fetch('portraits.json');if(cache.ok){const data=await cache.json();people=people.map(p=>({...p,...(data[p.title]||{})}))}}catch(e){console.debug('Cache non disponibile',e)}setPhase('ready');$('engineStatus').textContent=people.length+' voci selezionate · caricamento Python';
  // Optional Python WASM. Game remains playable if the runtime CDN is unavailable.
- const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.js';s.onload=async()=>{try{const runtime=await window.loadPyodide();const source=await fetch('engine.py');if(!source.ok)throw Error('Motore');runtime.runPython(await source.text());py=runtime;$('engineStatus').textContent='Motore Python · '+people.length+' voci iniziali'}catch(e){$('engineStatus').textContent='Motore compatibile JS · '+people.length+' voci iniziali'}};s.onerror=()=>{$('engineStatus').textContent='Motore compatibile JS · '+people.length+' voci iniziali'};document.head.append(s);
+ const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/pyodide/v314.0.8/full/pyodide.js';s.onload=async()=>{try{const runtime=await window.loadPyodide();const source=await fetch('engine.py?v=2');if(!source.ok)throw Error('Motore');runtime.runPython(await source.text());py=runtime;$('engineStatus').textContent='Motore Python · '+people.length+' voci iniziali'}catch(e){$('engineStatus').textContent='Motore compatibile JS · '+people.length+' voci iniziali'}};s.onerror=()=>{$('engineStatus').textContent='Motore compatibile JS · '+people.length+' voci iniziali'};document.head.append(s);
  }catch(e){setFeedback('Impossibile caricare il catalogo. Ricarica la pagina.');$('engineStatus').textContent='Catalogo non disponibile'}
 }
 renderPlayers();updateTurn();init();
